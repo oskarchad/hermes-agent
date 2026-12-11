@@ -147,6 +147,8 @@ per variant and a name → variant table (`terminal_backends/`, its table still 
 
 ## Routing Table
 
+Fork ADRs: [index](docs/adr/README.md).
+
 | Area | Read | Covers |
 |---|---|---|
 | `run_agent.py`, `agent/` | `agent/AGENTS.md` | turn phases, message-flow invariants, compression, model/aux resolution, i18n |
