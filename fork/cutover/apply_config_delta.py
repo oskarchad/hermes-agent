@@ -15,7 +15,7 @@ import sys
 home, is_root = sys.argv[1], "--root" in sys.argv[2:]
 os.environ["HERMES_HOME"] = home  # before any hermes import
 
-from hermes_cli.config import atomic_config_replace, get_config_path, read_user_config_raw  # noqa: E402
+from hermes_cli.config import atomic_config_replace, get_config_path, read_user_config_raw
 
 # Anchored on the executable: the deny matcher projects every executable word to the start of a
 # candidate, so `cd x && gh pr merge 1` still matches while quoted PR bodies do not.

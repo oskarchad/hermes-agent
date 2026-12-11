@@ -15,7 +15,7 @@ import sys
 home, flags = sys.argv[1], set(sys.argv[2:])
 os.environ["HERMES_HOME"] = home  # before any hermes import: config paths resolve from it
 
-from approval.floors import _match_user_deny_rule  # noqa: E402
+from approval.floors import _match_user_deny_rule
 
 GH_BLOCK = ["gh pr merge 12", "gh pr merge 12 --squash --delete-branch", "gh pr merge",
             "cd /srv/x && gh pr merge 12", "gh -R oskarchad/Ecom-Dashboard pr merge 12",
