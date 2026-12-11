@@ -1836,6 +1836,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Run the dispatcher inside the gateway process (~300µs per idle tick). False only if you
         # run it as a separate unit or don't want the gateway spawning workers.
         "dispatch_in_gateway": True,
+        # Fork: extra app-pinned PR checks by repo and base branch, read from the Kanban root
+        # config. The only source when the Rules API is unavailable on the repository plan.
+        # Example: {"owner/repo": {"main": [{"context": "Quality gate", "app_id": 15368}]}}.
+        "required_pr_checks": {},
         # Auto-claim tasks in the review column and spawn the assigned profile with the bundled
         # sdlc-review skill. Disable where every review is done manually from the dashboard.
         "review_dispatch": True,

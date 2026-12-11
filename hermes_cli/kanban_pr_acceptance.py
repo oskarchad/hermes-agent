@@ -44,6 +44,11 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
         # or missing grant), not a transient API failure. Persist only the status
         # code + endpoint, never gh's stderr (credentials/host details).
         denied = re.search(r"HTTP (40[134])", exc.stderr or "")
+        # Fork: a private repo on a free plan answers the Rules API with this 403. That is a
+        # plan limit, not an identity problem; kanban.required_pr_checks supplies the policy.
+        if (denied and denied[1] == "403" and "/rules/branches/" in endpoint
+                and "Upgrade to GitHub Pro or make this repository public" in (exc.stderr or "")):
+            raise _RulesPlanLimited from None
         if denied:
             raise _GateAuthError(f"HTTP {denied[1]} on {endpoint.split('?')[0]}") from None
         if exc.returncode == 4:  # gh's authentication-required exit: this profile has no login
@@ -59,6 +64,36 @@ class _GateAuthError(RuntimeError):
     """gh was refused at HTTP 401/403/404 (or GraphQL returned no repository):
     this profile's login cannot see the repo — an identity problem to fix, not
     an infrastructure blip to retry."""
+
+
+class _RulesPlanLimited(RuntimeError):
+    """Fork: the Rules API is not available on this repository's GitHub plan."""
+
+
+def _configured_checks(repo: str, branch: str) -> set[tuple[str, int]]:
+    """Fork: ``kanban.required_pr_checks`` from the shared Kanban root config — never the
+    completing agent's own config, so no profile can erase the board's requirements."""
+    from hermes_cli.config_backend import read_config_doc
+    from hermes_cli.config_effective import _effective
+    from hermes_cli.kanban_db import kanban_home
+
+    try:
+        raw = read_config_doc(kanban_home() / "config.yaml")
+    except FileNotFoundError:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("Kanban root config is not a mapping")
+    try:
+        checks = ((_effective(raw).get("kanban") or {}).get("required_pr_checks") or {}).get(repo, {}).get(branch) or []
+    except AttributeError:
+        raise ValueError("kanban.required_pr_checks must map repo -> branch -> list") from None
+    required = set()
+    for check in checks:
+        if (not isinstance(check, dict) or not isinstance(check.get("context"), str) or not check["context"].strip()
+                or type(check.get("app_id")) is not int or check["app_id"] <= 0):
+            raise ValueError("Each kanban.required_pr_checks entry needs a context and a positive app_id")
+        required.add((check["context"], check["app_id"]))
+    return required
 
 
 # Every key gh can read a login from, github.com and GitHub Enterprise alike. All of them are
@@ -164,13 +199,17 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("PR is closed or current head is unavailable")
         protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
         required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
-        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
-                     paginate=True, profile_home=profile_home)
+        try:
+            rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
+                         paginate=True, profile_home=profile_home)
+        except _RulesPlanLimited:
+            rules = []
         for page in rules:
             for rule in page:
                 if rule["type"] == "required_status_checks":
                     required.update((r["context"], r.get("integration_id"))
                                     for r in rule["parameters"]["required_status_checks"])
+        required |= _configured_checks(repo, branch)
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         if not required:
             receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."

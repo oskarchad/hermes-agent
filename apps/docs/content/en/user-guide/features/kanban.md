@@ -834,6 +834,7 @@ Config knobs (all under `kanban:` in `~/.hermes/config.yaml`):
 | `auto_subscribe_on_create` | `true` | When `kanban_create` runs inside a persistent gateway/TUI session, terminal events resume that originating agent with a synthetic status turn. Set to `false` for passive completion or to require explicit `kanban_notify-subscribe` calls. Independent of `auto_decompose`. |
 | `notify_in_gateway` | `true` | Poll and deliver Kanban subscriptions from this gateway. Set to `false` on agents that own no notification subscriptions to stop the idle five-second notifier poll. Independent of `dispatch_in_gateway`; non-dispatch gateways may still own agent-specific delivery adapters. |
 | `done_sub_retention_days` | `30` | Notify subscriptions survive `done` (reopen-safe) and are removed on `archived`. The notifier GC purges subscriptions whose task has been `done` or `blocked` with no new events for this many days, bounding sub-table growth on boards that never archive. `0` disables the sweep. |
+| `required_pr_checks` | `{}` | Fork (`kanban.required_pr_checks`): extra app-pinned required checks per repository and base branch, read from the Kanban root `config.yaml` (never the completing agent's), e.g. `{"owner/repo": {"main": [{"context": "Quality gate", "app_id": 15368}]}}`. Added to GitHub's own requirements; the only source when the Rules API is unavailable on the repository's plan. |
 
 And the two auxiliary LLM slots:
 

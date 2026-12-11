@@ -20,10 +20,17 @@ def github(tmp_path, monkeypatch):
             state["requests"].append(self.path)
             sha = state["head"]
             if self.path == "/graphql":
+                rule = None if state.get("plan_limited") else {"requiredStatusChecks": [
+                    {"context": "required", "app": {"databaseId": 1}}]}
                 value = {"data": {"repository": {"pullRequest": {
                     "headRefOid": sha, "baseRefName": "main", "state": "OPEN",
-                    "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
-                        {"context": "required", "app": {"databaseId": 1}}]}}}}}}
+                    "baseRef": {"branchProtectionRule": rule}}}}}
+            elif "/rules/branches/" in self.path and state.get("plan_limited"):
+                # What GitHub answers for a private repository on a free plan.
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b'{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature."}')
+                return
             elif "/rules/branches/" in self.path:
                 value = [[]]
             elif "/check-runs" in self.path:
@@ -60,9 +67,11 @@ def github(tmp_path, monkeypatch):
     shim = tmp_path / "bin"
     shim.mkdir()
     gh = shim / "gh"
-    gh.write_text(f"#!{sys.executable}\nimport sys,urllib.request\n"
+    gh.write_text(f"#!{sys.executable}\nimport sys,urllib.request,urllib.error\n"
                   f"u='http://127.0.0.1:{server.server_port}/'+sys.argv[2]\n"
-                  "print(urllib.request.urlopen(u).read().decode())\n")
+                  "try:\n    print(urllib.request.urlopen(u).read().decode())\n"
+                  "except urllib.error.HTTPError as e:\n"
+                  "    sys.stderr.write('gh: ' + e.read().decode() + ' (HTTP %d)\\n' % e.code); sys.exit(1)\n")
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
@@ -107,6 +116,28 @@ def test_pr_completion_requires_current_required_evidence(github):
         local = kb.create_task(conn, title="local", completion_contract="local-only")
         assert kb.complete_task(conn, local, summary="https://github.com/acme/repo/pull/7 is background context")
         assert len(github["requests"]) == before
+
+
+@pytest.mark.platforms("linux")
+def test_plan_limited_rules_api_takes_required_checks_from_kanban_root_policy(github):
+    """Fork: a private free-plan repo 403s the Rules API and has no branch protection.
+    The Kanban root's kanban.required_pr_checks is then the policy, pinned to an app."""
+    from hermes_cli.kanban_pr_acceptance import collect_acceptance
+
+    github["plan_limited"] = True
+    url = "https://github.com/acme/repo/pull/7"
+    no_policy = collect_acceptance("acme/repo", url)
+    assert no_policy["ok"] is False and no_policy["classification"] != "auth"
+
+    root_config = kb.kanban_home() / "config.yaml"
+    root_config.write_text(
+        "kanban:\n  required_pr_checks:\n    acme/repo:\n      main:\n"
+        "        - {context: required, app_id: 1}\n")
+    accepted = collect_acceptance("acme/repo", url)
+    assert accepted["ok"] is True and accepted["required"] == [{"context": "required", "app_id": 1}]
+
+    root_config.write_text(root_config.read_text().replace("app_id: 1", "app_id: 2"))  # another app's run
+    assert collect_acceptance("acme/repo", url)["ok"] is False
 
 
 @pytest.mark.platforms("linux")
