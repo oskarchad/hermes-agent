@@ -850,6 +850,25 @@ class TestSnapshotScopeGuards:
         assert not any(p.startswith("chrome_cdp_profile/") for p in tree)
 
 
+class TestDatabaseFilesExcluded:
+    def test_sqlite_stores_and_sidecars_are_never_snapshotted(self, mgr, work_dir):
+        """Fork contract: a checkpoint never captures a live database or its WAL/SHM/journal."""
+        dbs = ["state.db", "state.db-wal", "state.db-shm", "state.db-journal",
+               "data/app.sqlite", "data/app.sqlite3"]
+        for rel in dbs:
+            (work_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+            (work_dir / rel).write_bytes(b"SQLite format 3\x00")
+        assert mgr.ensure_checkpoint(str(work_dir), "with dbs") is True
+
+        tree = subprocess.run(
+            ["git", f"--git-dir={_store_path()}", "ls-tree", "-r", "--name-only",
+             _ref_name(_project_hash(str(work_dir)))],
+            capture_output=True, text=True, check=True,
+        ).stdout.split()
+        assert "main.py" in tree
+        assert not set(dbs) & set(tree)
+
+
 class TestTouchProjectMalformedMeta:
     """_touch_project must not raise when the project metadata file is corrupted.
 

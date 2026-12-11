@@ -157,6 +157,14 @@ DEFAULT_EXCLUDES = [
     # hundreds of MB of cache that are never project state.
     "chrome_cdp_profile/",
     "agent-browser-chrome-*/",
+    # Fork: live databases and their sidecars. A snapshot of a WAL database mid-write is not
+    # restorable, and restoring one over a live store corrupts it.
+    "*.db",
+    "*-wal",
+    "*-shm",
+    "*-journal",
+    "*.sqlite",
+    "*.sqlite3",
 ]
 
 # Git subprocess timeout (seconds).
