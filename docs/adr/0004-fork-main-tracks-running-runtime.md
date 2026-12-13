@@ -41,3 +41,22 @@ runtime fixes could only land as PRs against `backup/live-*` branches.
 Installing the adoption merge does not change any runtime file. Upgrading
 upstream stays a separate overlay decision (ADR 0002). This ADR authorizes no
 merge, deploy or restart; those stay with the operator gates.
+
+## Amendment 2026-12-13: runtime runs clean upstream releases
+
+Oskar's update rule is now "update Hermes to the clean upstream release first, then
+re-add our modules". Since v1.0.2 the runtime checkout runs the release tree with no
+fork code, so `main` no longer matched the runtime (task t_08e82634).
+
+- Each upstream update is one adoption merge into `main`: first parent the old `main`,
+  second parent the release tag commit. Its tree is the release tree plus this `docs/`
+  directory. `main` then fast-forwards to it through a PR. Nothing is force-pushed, and
+  the earlier fork commits stay reachable through the first-parent history.
+- `docs/` is the only path that may differ from the release tree. Root `AGENTS.md` stays
+  upstream's, because its 12k-character cap leaves no room for the old index line.
+- A custom behaviour returns only as its own PR on top of such a merge, after a check
+  that a live consumer still needs it and that upstream has no native equivalent.
+- The fork CI guards described above are not carried: the release workflows are taken
+  as they are, and fork Actions have not run since 2026-10-08.
+- ADR 0001 and docs 0001–0003 describe fork code that the runtime has not run since
+  v1.0.2. They stay as history until a PR brings their behaviour back.

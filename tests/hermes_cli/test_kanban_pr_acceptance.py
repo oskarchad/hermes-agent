@@ -22,19 +22,13 @@ def github(tmp_path, monkeypatch):
             if self.path == "/graphql":
                 value = {"data": {"repository": {"pullRequest": {
                     "headRefOid": sha, "baseRefName": "main", "state": "OPEN",
-                    "baseRef": {"branchProtectionRule": {"requiredStatusChecks": state.get("required", [
-                        {"context": "required", "app": {"databaseId": 1}}])}}}}}}
+                    "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
+                        {"context": "required", "app": {"databaseId": 1}}]}}}}}}
             elif "/rules/branches/" in self.path:
-                if state.get("rules_error"):
-                    code, message = state["rules_error"]
-                    self.send_response(code)
-                    self.end_headers()
-                    self.wfile.write(message.encode())
-                    return
                 value = [[]]
             elif "/check-runs" in self.path:
                 run = {"id": 42, "name": "required", "head_sha": sha,
-                       "app": {"id": state.get("app_id", 1)}, "status": "in_progress" if state["conclusion"] == "pending" else "completed", "conclusion": state["conclusion"],
+                       "app": {"id": 1}, "status": "in_progress" if state["conclusion"] == "pending" else "completed", "conclusion": state["conclusion"],
                        "html_url": "https://github.com/acme/repo/actions/runs/42"}
                 if state.get("stale"):
                     run["head_sha"] = "b" * 40
@@ -66,16 +60,12 @@ def github(tmp_path, monkeypatch):
     shim = tmp_path / "bin"
     shim.mkdir()
     gh = shim / "gh"
-    gh.write_text(f"#!{sys.executable}\nimport sys,urllib.request,urllib.error\n"
+    gh.write_text(f"#!{sys.executable}\nimport sys,urllib.request\n"
                   f"u='http://127.0.0.1:{server.server_port}/'+sys.argv[2]\n"
-                  "try:\n print(urllib.request.urlopen(u).read().decode())\n"
-                  "except urllib.error.HTTPError as e:\n"
-                  " print(f'gh: {e.read().decode()} (HTTP {e.code})', file=sys.stderr)\n"
-                  " sys.exit(1)\n")
+                  "print(urllib.request.urlopen(u).read().decode())\n")
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "home"))
     kb.init_db()
     try:
         yield state
@@ -155,7 +145,8 @@ def test_acceptance_runs_gh_as_the_assignee_profile(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(launch_home))
     assignee_home = launch_home / "profiles" / "b"
     assignee_home.mkdir(parents=True)
-    (assignee_home / ".env").write_text("GH_TOKEN=b-token\n", encoding="utf-8")
+    (assignee_home / ".env").write_text("GH_TOKEN=b-token\nBWS_ACCESS_TOKEN=b-vault\n"
+                                        "OP_SERVICE_ACCOUNT_TOKEN=b-op\n", encoding="utf-8")
     # Ambient residue that must NOT decide the login.
     monkeypatch.setenv("GH_TOKEN", "launch-token")
     monkeypatch.setenv("GH_CONFIG_DIR", "/nonexistent/launch/gh")
@@ -181,6 +172,8 @@ def test_acceptance_runs_gh_as_the_assignee_profile(tmp_path, monkeypatch):
         assert "acme/repo" in receipts[-1]["detail"]
     captured = json.loads(env_dump.read_text())
     assert captured["GH_TOKEN"] == "b-token"
+    # gh never needs the profile's vault bootstrap token, even though its .env holds one.
+    assert "BWS_ACCESS_TOKEN" not in captured and "OP_SERVICE_ACCOUNT_TOKEN" not in captured
     assert captured.get("GH_CONFIG_DIR") != "/nonexistent/launch/gh"
     assert "credentials" in (kb.get_task(conn, tid).last_failure_error or "")
 
@@ -226,6 +219,120 @@ def test_assignee_without_own_gh_login_never_falls_through_to_ambient_login(tmp_
     assert "GH_TOKEN" not in captured and "GITHUB_TOKEN" not in captured
 
 
+@pytest.mark.platforms("posix")
+def test_gh_env_carries_only_gh_credentials_not_the_whole_profile_scope(tmp_path, monkeypatch):
+    """#134669: gh needs only its own login, so the child env must not overlay the assignee
+    profile's entire secret scope — provider keys and adapter secrets stay out — while the
+    #122689 identity guarantees still hold (the assignee's own GH_TOKEN wins over ambient)."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+
+    launch_home = tmp_path / "home"
+    launch_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    assignee_home = launch_home / "profiles" / "b"
+    assignee_home.mkdir(parents=True)
+    (assignee_home / ".env").write_text(
+        "GH_TOKEN=b-token\nWEIXIN_ADAPTER_SECRET=wx-secret-xyz\nPROVIDER_API_KEY=sk-zzz-999\n",
+        encoding="utf-8")
+    # Ambient residue that must not decide the login.
+    monkeypatch.setenv("GH_TOKEN", "launch-token")
+
+    env = _gh_env(str(assignee_home)) or {}
+    assert env["GH_TOKEN"] == "b-token"  # assignee identity preserved over ambient
+    assert "WEIXIN_ADAPTER_SECRET" not in env  # non-gh profile secret stays out
+    assert "PROVIDER_API_KEY" not in env  # the assignee's provider key stays out too
+    # Ambient GH_CONFIG_DIR is dropped and no fail-closed pin fires (a GH_TOKEN exists),
+    # so gh's config dir is simply absent from the child env.
+    assert "GH_CONFIG_DIR" not in env
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("token_key", ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"])
+def test_enterprise_only_profile_still_gets_the_fail_closed_pin(tmp_path, monkeypatch, token_key):
+    """Every acceptance call targets github.com, where gh ignores the enterprise token vars and
+    GH_HOST. A profile holding only an enterprise login therefore has no github.com login: it
+    must get the pin, not fall through to the launcher's ~/.config/gh/hosts.yml (#134669)."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+
+    launch_home = tmp_path / "home"
+    launch_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    assignee_home = launch_home / "profiles" / "b"
+    assignee_home.mkdir(parents=True)
+    (assignee_home / ".env").write_text(f"GH_HOST=ghe.corp\n{token_key}=ghe-token\n", encoding="utf-8")
+    monkeypatch.setenv("GH_TOKEN", "launch-token")
+
+    env = _gh_env(str(assignee_home)) or {}
+    assert env.get("GH_TOKEN") != "launch-token"
+    assert token_key not in env and "GH_HOST" not in env
+    assert env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+
+
+@pytest.mark.platforms("posix")
+def test_gh_env_drops_ambient_enterprise_login_on_loginless_profile(tmp_path, monkeypatch):
+    """#134669 follow-up: the enterprise login keys are on no strip list, so an ambient
+    GHE token (the launcher's) surviving into a routed profile with no gh login of its
+    own would satisfy the fail-closed check and run gh as the launcher — the #122689
+    identity leak for GitHub Enterprise. The trio must be dropped, and the pin must fire."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+
+    launch_home = tmp_path / "home"
+    launch_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    assignee_home = launch_home / "profiles" / "b"
+    assignee_home.mkdir(parents=True)
+    (assignee_home / ".env").write_text("OPENAI_API_KEY=sk-aaa\n", encoding="utf-8")
+    # Ambient enterprise login the launcher happens to carry.
+    monkeypatch.setenv("GH_HOST", "ghe.corp")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "launch-ghe")
+    monkeypatch.setenv("GITHUB_ENTERPRISE_TOKEN", "launch-ghe-2")
+
+    env = _gh_env(str(assignee_home)) or {}
+    assert "GH_HOST" not in env and "GH_ENTERPRISE_TOKEN" not in env
+    assert "GITHUB_ENTERPRISE_TOKEN" not in env
+    # No login of its own survived, so the fail-closed pin fires instead of a fall-through.
+    assert env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+
+
+@pytest.mark.platforms("posix")
+def test_gh_env_keeps_the_assignee_profiles_own_proxy(tmp_path, monkeypatch):
+    """A routed child loses the launcher's .env, so a proxy in the assignee's own .env must still
+    reach gh or it cannot reach github.com; a proxy is not a login, so the pin still fires."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+
+    launch_home = tmp_path / "home"
+    launch_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    assignee_home = launch_home / "profiles" / "b"
+    assignee_home.mkdir(parents=True)
+    (assignee_home / ".env").write_text("HTTPS_PROXY=http://corp-proxy:3128\nNO_PROXY=localhost\n",
+                                        encoding="utf-8")
+
+    env = _gh_env(str(assignee_home)) or {}
+    assert env["HTTPS_PROXY"] == "http://corp-proxy:3128" and env["NO_PROXY"] == "localhost"
+    assert env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+
+
+@pytest.mark.platforms("posix")
+def test_gh_env_empty_transport_var_in_assignee_env_clears_the_inherited_one(tmp_path, monkeypatch):
+    """``NO_PROXY=`` in the assignee's .env clears a shell-wide ``NO_PROXY=*`` (else gh would bypass
+    the assignee's proxy); an empty login key still is no login, so the pin fires."""
+    from hermes_cli.kanban_pr_acceptance import _gh_env
+
+    launch_home = tmp_path / "home"
+    launch_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    monkeypatch.setenv("NO_PROXY", "*")
+    assignee_home = launch_home / "profiles" / "b"
+    assignee_home.mkdir(parents=True)
+    (assignee_home / ".env").write_text("GH_TOKEN=\nHTTPS_PROXY=http://corp-proxy:3128\nNO_PROXY=\n",
+                                        encoding="utf-8")
+
+    env = _gh_env(str(assignee_home)) or {}
+    assert env["HTTPS_PROXY"] == "http://corp-proxy:3128" and env["NO_PROXY"] == ""
+    assert "GH_TOKEN" not in env and env["GH_CONFIG_DIR"] == str(assignee_home / "gh")
+
+
 def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, monkeypatch):
     """A card assigned to a profile that no longer exists must not run gh as the completing
     process's ambient login: classification `auth` naming the profile, gh never invoked."""
@@ -240,133 +347,3 @@ def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, m
             "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
     assert receipt["classification"] == "auth"
     assert "'ghost'" in receipt["detail"] and "cannot be resolved" in receipt["detail"]
-
-
-@pytest.mark.platforms("linux")
-@pytest.mark.parametrize("fault, expected", [
-    ("none", "success"), ("no_plan_error", "success"), ("pending", "pending"),
-    ("failure", "failure"), ("missing", "missing"), ("stale", "stale"),
-    ("head_change", "stale"), ("wrong_app", "missing"), ("auth403", "auth"),
-    ("auth401", "auth"), ("no_policy", "missing"), ("wrong_repo", "missing"),
-    ("wrong_branch", "missing"), ("repository_extra", "missing"),
-    ("bad_policy", "infra"), ("skipped", "infra"),
-])
-def test_explicit_pr_policy_survives_plan_limits_without_weakening_evidence(github, fault, expected):
-    from pathlib import Path
-    from hermes_cli.config import atomic_config_write
-
-    policy = {"acme/repo": {"main": [{"context": "required", "app_id": 1}]}}
-    github.update(required=[], rules_error=(403, "Upgrade to GitHub Pro or make this repository public"))
-    if fault == "no_plan_error":
-        github.pop("rules_error")
-    elif fault in {"pending", "failure", "skipped"}:
-        github["conclusion"] = fault
-    elif fault in {"missing", "stale", "head_change"}:
-        github[fault] = True
-    elif fault == "wrong_app":
-        github["app_id"] = 2
-    elif fault.startswith("auth"):
-        github["rules_error"] = (int(fault[4:]), "Resource not accessible by integration")
-    elif fault == "no_policy":
-        policy = {}
-    elif fault == "wrong_repo":
-        policy = {"other/repo": policy["acme/repo"]}
-    elif fault == "wrong_branch":
-        policy = {"acme/repo": {"release": policy["acme/repo"]["main"]}}
-    elif fault == "repository_extra":
-        github["required"] = [{"context": "repository-required", "app": {"databaseId": 1}}]
-    elif fault == "bad_policy":
-        policy["acme/repo"]["main"][0]["app_id"] = "untrusted"
-    atomic_config_write(Path(os.environ["HERMES_HOME"]) / "config.yaml",
-                        {"kanban": {"required_pr_checks": policy}})
-    with connect() as conn:
-        tid = kb.create_task(conn, title="Explicit PR policy", completion_contract="acme/repo")
-        ok = kb.complete_task(conn, tid, result="done",
-                             metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
-        receipt = json.loads(conn.execute(
-            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
-        assert receipt["classification"] == expected
-        assert ok is (expected == "success")
-        assert (kb.get_task(conn, tid).status == "done") is ok
-        if fault == "none":
-            assert receipt["rules_api"] == "plan_unavailable"
-            assert receipt["policy_required"] == [{"context": "required", "app_id": 1}]
-
-
-@pytest.mark.platforms("linux")
-def test_broken_explicit_policy_cannot_fall_back_to_success(github):
-    from pathlib import Path
-    from hermes_cli.kanban_pr_acceptance import collect_acceptance
-
-    # Native required check is green, but an unreadable owner policy must still block.
-    (Path(os.environ["HERMES_HOME"]) / "config.yaml").write_text("kanban: [broken: [", encoding="utf-8")
-    receipt = collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
-    assert receipt["classification"] == "infra"
-    assert receipt["ok"] is False
-
-
-@pytest.mark.platforms("linux")
-def test_shared_board_policy_does_not_follow_completing_profile(github, tmp_path, monkeypatch):
-    from pathlib import Path
-    from hermes_cli.config import atomic_config_write
-
-    owner = Path(os.environ["HERMES_KANBAN_HOME"])
-    config = owner / "config.yaml"
-    atomic_config_write(config, {"kanban": {"required_pr_checks": {
-        "acme/repo": {"main": [{"context": "owner-required", "app_id": 1}]}}}})
-    callers = [owner, tmp_path / "other-profile"]
-    callers[1].mkdir()
-    atomic_config_write(callers[1] / "config.yaml", {"kanban": {"required_pr_checks": {}}})
-    with connect() as conn:
-        tid = kb.create_task(conn, title="Shared policy", completion_contract="acme/repo")
-        for caller in callers:
-            monkeypatch.setenv("HERMES_HOME", str(caller))
-            assert not kb.complete_task(conn, tid, result="done",
-                metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
-            assert kb.get_task(conn, tid).status != "done"
-            receipt = json.loads(conn.execute(
-                "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance' ORDER BY rowid DESC",
-                (tid,)).fetchone()[0])
-            assert receipt["policy_required"] == [{"context": "owner-required", "app_id": 1}]
-        # Updating the shared policy is visible from the other profile immediately.
-        atomic_config_write(config, {"kanban": {"required_pr_checks": {
-            "acme/repo": {"main": [{"context": "required", "app_id": 1}]}}}})
-        assert kb.complete_task(conn, tid, result="done",
-            metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
-
-
-@pytest.mark.platforms("linux")
-@pytest.mark.parametrize("root", ["broken", "[]", "false", "42"])
-def test_malformed_policy_root_blocks_even_after_effective_cache_read(github, root):
-    from pathlib import Path
-    from hermes_cli.config_effective import load_user_config_effective
-    from hermes_cli.kanban_pr_acceptance import collect_acceptance
-
-    path = Path(os.environ["HERMES_KANBAN_HOME"]) / "config.yaml"
-    path.write_text(root, encoding="utf-8")
-    # General config consumers normalize invalid roots and cache the empty mapping.
-    assert load_user_config_effective(path, fail_closed=True) == {}
-    receipt = collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
-    assert receipt["classification"] == "infra"
-    assert receipt["ok"] is False
-
-
-@pytest.mark.platforms("linux")
-def test_frozen_worker_config_cannot_replace_shared_pr_policy(github):
-    import subprocess
-    from pathlib import Path
-    from hermes_cli.config import atomic_config_write
-
-    atomic_config_write(Path(os.environ["HERMES_KANBAN_HOME"]) / "config.yaml",
-        {"kanban": {"required_pr_checks": {"acme/repo": {
-            "main": [{"context": "owner-required", "app_id": 1}]}}}})
-    # A fresh real worker binds before imports; its weaker snapshot must not govern completion.
-    code = """from agent.safe_worker_policy import _bind_worker_config
-_bind_worker_config({"kanban": {"required_pr_checks": {}}})
-from hermes_cli.kanban_pr_acceptance import collect_acceptance
-r = collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
-assert not r["ok"] and r["classification"] == "missing", r
-assert r["policy_required"] == [{"context": "owner-required", "app_id": 1}], r
-"""
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=False)
-    assert result.returncode == 0, result.stderr
