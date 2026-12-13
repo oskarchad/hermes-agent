@@ -44,10 +44,6 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
         # or missing grant), not a transient API failure. Persist only the status
         # code + endpoint, never gh's stderr (credentials/host details).
         denied = re.search(r"HTTP (40[134])", exc.stderr or "")
-        if (denied and denied[1] == "403"
-                and re.fullmatch(r"repos/[^/]+/[^/]+/rules/branches/[^?]+(?:\?.*)?", endpoint)
-                and "Upgrade to GitHub Pro or make this repository public" in (exc.stderr or "")):
-            raise _GatePlanUnavailable("Rules API is unavailable on this repository plan") from None
         if denied:
             raise _GateAuthError(f"HTTP {denied[1]} on {endpoint.split('?')[0]}") from None
         if exc.returncode == 4:  # gh's authentication-required exit: this profile has no login
@@ -59,14 +55,31 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
     return value
 
 
-class _GatePlanUnavailable(RuntimeError):
-    """Known Rules API plan restriction, not a credential failure."""
-
-
 class _GateAuthError(RuntimeError):
     """gh was refused at HTTP 401/403/404 (or GraphQL returned no repository):
     this profile's login cannot see the repo — an identity problem to fix, not
     an infrastructure blip to retry."""
+
+
+# Every key gh can read a login from, github.com and GitHub Enterprise alike. All of them are
+# dropped from the launcher's env for a routed child; only _GH_GITHUB_LOGIN_KEYS come back.
+_GH_LOGIN_KEYS = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GH_HOST",
+    "GH_CONFIG_DIR",
+)
+# Every call here targets github.com (`--hostname github.com`, github.com PR URLs), where gh
+# ignores the enterprise token vars and GH_HOST. So only these are re-added from the profile, and
+# only these prove a login: an enterprise-only profile must still get the fail-closed pin below,
+# or gh falls through to the launcher's ~/.config/gh/hosts.yml for github.com.
+_GH_GITHUB_LOGIN_KEYS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR")
+# Not a login, but gh cannot reach github.com without them where the profile's .env sets them
+# (a proxy in .env is documented; a routed child loses the launcher's .env copy).
+_GH_TRANSPORT_KEYS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy",
+                      "http_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR")
 
 
 def _gh_env(profile_home: str | None) -> dict[str, str] | None:
@@ -74,23 +87,33 @@ def _gh_env(profile_home: str | None) -> dict[str, str] | None:
 
     The completion boundary runs in the worker (assignee), the CLI, or a
     reviewer/dispatcher turn, so an ambient ``gh`` login is whichever process
-    happened to call it (#122689). ``served_profile_child_env(inherit_credentials=True)``
-    is the seam for "this child acts for that profile": it scrubs the launch
-    profile's credential residue and overlays the target profile's own
-    ``GH_TOKEN``/``GH_CONFIG_DIR`` (its ``.env`` + external secret sources).
+    happened to call it (#122689). gh needs only its own login, so the env keeps
+    the provider scrub — ``served_profile_child_env(inherit_credentials=False)``,
+    its "caller re-adds the few keys the child needs" contract — and re-adds
+    exactly gh's github.com login keys (``_GH_GITHUB_LOGIN_KEYS``) from the target profile's own secret scope
+    instead of overlaying the whole scope (#134669: the gh child never needs
+    the assignee's provider keys or adapter secrets).
     ``None`` keeps the ambient env — unassigned cards behave exactly as before.
     """
     if not profile_home:
         return None
-    from tools.environments.local import _is_routed_home, hermes_subprocess_env, served_profile_child_env
-    base = hermes_subprocess_env(inherit_credentials=True)
+    from agent.secret_scope import build_profile_secret_scope
+    from terminal_backends.local import _is_routed_home, hermes_subprocess_env, served_profile_child_env
+    base = hermes_subprocess_env(inherit_credentials=False)
     routed = _is_routed_home(profile_home)
     if routed:
-        # gh's config dir decides which login `gh api` uses, yet it is a path, not a
-        # credential, so no scrub list sees it; the target's own value is overlaid from its .env.
-        base.pop("GH_CONFIG_DIR", None)
-    env = served_profile_child_env(base=base, target_home=profile_home, inherit_credentials=True)
-    if routed and not (env.keys() & {"GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"}):
+        # The launcher's own gh login must not reach the child: GH_TOKEN/GITHUB_TOKEN are
+        # already scrubbed by hermes_subprocess_env, but the enterprise trio (GH_HOST,
+        # GH_/GITHUB_ENTERPRISE_TOKEN) is on no strip list, and a surviving ambient token
+        # would reach the child (#122689, the GHE case). The target's own github.com login keys
+        # are re-added from its secret scope below.
+        for key in _GH_LOGIN_KEYS:
+            base.pop(key, None)
+    env = served_profile_child_env(base=base, target_home=profile_home, inherit_credentials=False)
+    scope = build_profile_secret_scope(Path(profile_home))
+    env.update((key, scope[key]) for key in _GH_GITHUB_LOGIN_KEYS if scope.get(key))
+    env.update((key, scope[key]) for key in _GH_TRANSPORT_KEYS if key in scope)  # NO_PROXY= clears
+    if routed and not (env.keys() & set(_GH_GITHUB_LOGIN_KEYS)):
         # HOME/XDG_CONFIG_HOME are still the launch process's: without a login of its own the
         # child would fall through to ~/.config/gh/hosts.yml — the ambient login. Pin gh's config
         # to a profile-owned dir so it fails "not logged in" (exit 4 -> auth) instead.
@@ -110,67 +133,6 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
         return resolve_profile_env(normalize_profile_name(assignee))
     except (FileNotFoundError, ValueError):
         raise _GateAuthError(f"assignee profile {assignee!r} cannot be resolved") from None
-
-
-def _configured_checks(repo: str, branch: str) -> set[tuple[str, int]]:
-    """Shared Kanban-root policy, independent of the completing profile or its snapshot."""
-    from ruamel.yaml.error import YAMLError
-
-    from hermes_cli.config_backend import ConfigBackendUnavailable, read_config_doc
-    from hermes_cli.config_effective import _effective
-    from hermes_cli.kanban_db import kanban_home
-
-    try:
-        try:
-            raw = read_config_doc(kanban_home() / "config.yaml")
-        except FileNotFoundError:
-            raw = None
-        # A normal config read may cache a malformed root as {} or return the worker's
-        # frozen profile snapshot. Neither can erase shared acceptance requirements.
-        if raw is not None and not isinstance(raw, dict):
-            raise ValueError("PR acceptance configuration must be a mapping")
-        config = _effective(raw if raw is not None else {})
-    except (OSError, ValueError, YAMLError, ConfigBackendUnavailable):
-        raise ValueError("PR acceptance configuration is unavailable") from None
-    kanban = config.get("kanban", {})
-    if not isinstance(kanban, dict):
-        raise ValueError("Invalid kanban configuration")
-    policies = kanban.get("required_pr_checks", {})
-    if not isinstance(policies, dict) or not isinstance(policies.get(repo, {}), dict):
-        raise ValueError("Invalid required_pr_checks repository policy")
-    checks = policies.get(repo, {}).get(branch, [])
-    if not isinstance(checks, list):
-        raise ValueError("Invalid required_pr_checks branch policy")
-    required = set()
-    for check in checks:
-        if (not isinstance(check, dict) or not isinstance(check.get("context"), str)
-                or not check["context"].strip() or type(check.get("app_id")) is not int
-                or check["app_id"] <= 0):
-            raise ValueError("Each configured PR check needs a context and positive app_id")
-        required.add((check["context"], check["app_id"]))
-    return required
-
-
-def _required_checks(pr: dict, repo: str, branch: str, profile_home: str | None,
-                     receipt: dict) -> set[tuple[str, int | None]]:
-    protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
-    required = {(r["context"], (r.get("app") or {}).get("databaseId"))
-                for r in protection.get("requiredStatusChecks", [])}
-    try:
-        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
-                     paginate=True, profile_home=profile_home)
-        receipt["rules_api"] = "available"
-    except _GatePlanUnavailable:
-        rules = []
-        receipt["rules_api"] = "plan_unavailable"
-    for page in rules:
-        for rule in page:
-            if rule["type"] == "required_status_checks":
-                required.update((r["context"], r.get("integration_id"))
-                                for r in rule["parameters"]["required_status_checks"])
-    policy = _configured_checks(repo, branch)
-    receipt["policy_required"] = [{"context": c, "app_id": a} for c, a in sorted(policy)]
-    return required | policy
 
 
 def collect_acceptance(contract: str, published_pr: str | None,
@@ -200,10 +162,18 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["head_sha"] = sha
         if not re.fullmatch(r"[0-9a-f]{40}", sha) or pr["state"] not in {"OPEN", "MERGED"}:
             raise ValueError("PR is closed or current head is unavailable")
-        required = _required_checks(pr, repo, branch, profile_home, receipt)
+        protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
+        required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
+        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
+                     paginate=True, profile_home=profile_home)
+        for page in rules:
+            for rule in page:
+                if rule["type"] == "required_status_checks":
+                    required.update((r["context"], r.get("integration_id"))
+                                    for r in rule["parameters"]["required_status_checks"])
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         if not required:
-            receipt["detail"] = "No repository-required checks or explicit kanban.required_pr_checks policy cover this repository and base branch."
+            receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
             return receipt
         pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
                      paginate=True, profile_home=profile_home)
@@ -216,12 +186,16 @@ def collect_acceptance(contract: str, published_pr: str | None,
         for context, app_id in sorted(required, key=str):
             matching = [r for r in runs if r["name"] == context and
                         (app_id in (None, -1) or r["app"]["id"] == app_id)]
-            # A legacy status can satisfy an unpinned context, but never a check pinned to an app.
-            legacy = [s for s in statuses if s["context"] == context] if app_id in (None, -1) else []
-            selected = matching + ([max(legacy, key=lambda s: s["id"])] if legacy else [])
+            # Status APIs expose an actor, not the originating integration ID.
+            observed = [s for s in statuses if s["context"] == context]
+            latest = max(observed, key=lambda s: s["id"]) if observed else None
+            selected = matching + ([latest] if latest and app_id in (None, -1) else [])
             if not selected:
-                outcomes.append("missing")
-                receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
+                if latest and app_id is not None and app_id != -1:
+                    outcomes.append(_record_unverifiable_status(receipt, latest, sha, app_id))
+                else:
+                    outcomes.append("missing")
+                    receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
             for check in selected:
                 is_run = "conclusion" in check
                 outcome = check.get("conclusion") if is_run else check["state"]
@@ -251,9 +225,31 @@ def collect_acceptance(contract: str, published_pr: str | None,
         return receipt
 
 
+def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: int) -> str:
+    """Retain observed status evidence without treating an actor as an App."""
+    classification = "unverifiable_app"
+    receipt["checks"].append({
+        "name": status["context"], "id": status["id"], "url": status.get("target_url"),
+        "head_sha": sha, "classification": classification,
+        "conclusion": status["state"], "required_app_id": app_id,
+    })
+    receipt["detail"] = (
+        "A required context exists as a commit status, but GitHub's status API does not "
+        "expose its originating GitHub App ID; the configured app pin cannot be verified."
+    )
+    receipt["recovery"] = (
+        "Obtain authoritative GitHub App attribution before retrying completion; "
+        "do not remove the source pin or force completion. Use kanban_block to retain "
+        "the task and workspace while this native capability is unavailable."
+    )
+    return classification
+
+
 def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
     if check.get("head_sha", check.get("sha")) != sha:
         return "stale"
     if is_run and check.get("status") != "completed":
         return "pending"
+    if outcome is None:
+        return "infra"
     return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending"}.get(outcome, "infra")

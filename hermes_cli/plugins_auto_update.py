@@ -13,6 +13,8 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from hermes_cli.plugin_catalog import refresh_catalog_once
+
 logger = logging.getLogger(__name__)
 
 # A second updater of the same plugin is refused rather than queued: the first one's result already
@@ -100,7 +102,11 @@ def apply_unattended(name: str) -> None:
     target = pc._user_installed_plugin_dir(name)
     if target is None:
         raise pc.PluginOperationError(f"Plugin '{name}' is no longer installed.")
-    update_one(name, target, pc._console(), interactive=False, unattended=True)
+    if update_one(name, target, pc._console(), interactive=False, unattended=True):
+        # The tick runs in the gateway: reload the plugin here, or the gateway keeps serving the old
+        # version and a lazily imported file of the new one mixes in (#153300).
+        from hermes_cli.plugins_activation import load_and_go_live
+        load_and_go_live(target.name)
 
 
 # ── the auto-update switch ────────────────────────────────────────────────────────────────────
@@ -156,6 +162,7 @@ def _apply_one(name: str) -> dict[str, str]:
             "detail": ""}
 
 
+@refresh_catalog_once()
 def update_all_unattended() -> dict[str, Any]:
     """Check every installed plugin, then update each one ``hermes plugins update`` would move (same
     plan: catalog re-pins and tracked Git pulls; pinned, held and pip rows are skipped with why).
