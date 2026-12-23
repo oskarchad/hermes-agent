@@ -227,6 +227,14 @@ LIVE_RETRY_WAIT_CAP_S = 60.0
 RETRY_AFTER_CAP_S = 600.0
 
 
+def is_long_relayed_limit(status_code: Any, message: str) -> bool:
+    """True when a router relays an upstream's spent limit as its own 503 (9router: ``[429]: ...
+    (reset after 38h 45m 17s)``) and the window outlasts ``LIVE_RETRY_WAIT_CAP_S``: retrying the
+    same model cannot succeed, however transient the 503 looks."""
+    return (status_code == 503 and "[429]" in message
+            and (reset_delay_from_message(message) or 0) > LIVE_RETRY_WAIT_CAP_S)
+
+
 def provider_retry_after_seconds(error: Any) -> Optional[float]:
     """Provider-declared cooldown: the ``Retry-After`` header, else a ``retry_after`` body field
     (top level or nested under ``error``). None when absent, unparseable or zero: a zero or expired
