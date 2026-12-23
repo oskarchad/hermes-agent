@@ -60,3 +60,12 @@ fork code, so `main` no longer matched the runtime (task t_08e82634).
   as they are, and fork Actions have not run since 2026-10-08.
 - ADR 0001 and docs 0001–0003 describe fork code that the runtime has not run since
   v1.0.2. They stay as history until a PR brings their behaviour back.
+
+### Fork code on top of the release
+
+An adoption merge takes the release tree, so it silently drops every row below. Each
+update re-applies the row as its own PR, or deletes it once upstream has an equivalent.
+
+| Behaviour | Files | Proof | Drop when |
+| --- | --- | --- | --- |
+| A router 503 that relays a spent limit (`[429]`, reset over 60 s) switches model at once instead of waiting 600 s (t_0dfbecab) | `agent/retry_utils.py`, `agent/turn_recovery.py` | `tests/agent/test_relayed_limit_fallback.py` | that test passes on the clean release |
